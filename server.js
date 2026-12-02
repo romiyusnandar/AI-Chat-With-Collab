@@ -251,9 +251,11 @@ app.post('/api/chats/:chatId/regenerate', async (req, res) => {
   await runStreamResponse(req, res, chat, { thinking });
 });
 
-// Serve browser builds of markdown/sanitizer libs straight from node_modules
+// Serve browser builds of markdown/sanitizer/math/highlight libs straight from node_modules
 app.use('/vendor/marked', express.static(path.join(__dirname, 'node_modules/marked/lib')));
 app.use('/vendor/dompurify', express.static(path.join(__dirname, 'node_modules/dompurify/dist')));
+app.use('/vendor/katex', express.static(path.join(__dirname, 'node_modules/katex/dist')));
+app.use('/vendor/hljs', express.static(path.join(__dirname, 'node_modules/@highlightjs/cdn-assets')));
 
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));

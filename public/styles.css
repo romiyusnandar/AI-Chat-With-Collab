@@ -635,17 +635,47 @@ input[type="range"] {
   border-radius: var(--radius-sm);
   color: var(--muted);
 }
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 10px 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+}
 .msg-content table {
   width: 100%;
   border-collapse: collapse;
   font-size: 13.5px;
+  margin: 0;
 }
 .msg-content th, .msg-content td {
-  border: 1px solid var(--border);
-  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  padding: 7px 11px;
   text-align: left;
+  white-space: nowrap;
 }
+.msg-content th:last-child, .msg-content td:last-child { border-right: none; }
+.msg-content tr:last-child td { border-bottom: none; }
 .msg-content th { background: var(--surface); font-weight: 600; }
+
+/* KaTeX Math */
+.katex-display {
+  margin: 12px 0;
+  padding: 10px 14px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.katex { font-size: 1.04em; }
+
+/* Highlight.js override to blend with dark code-block surface */
+.code-block pre code.hljs {
+  background: transparent;
+  padding: 0;
+}
 .msg-content code {
   font-family: var(--font-mono);
   font-size: 12.8px;

@@ -786,9 +786,66 @@ function renderAssistantContent(row, rawContent, explicitReasoning = '', { strea
 }
 
 function renderMarkdownInto(el, raw) {
-  const html = marked.parse(raw || '');
-  el.innerHTML = DOMPurify.sanitize(html);
+  const { text: protectedText, mathSlots } = extractMath(raw || '');
+  const html = marked.parse(protectedText);
+  let safeHtml = DOMPurify.sanitize(html);
+
+  if (mathSlots.length) {
+    safeHtml = safeHtml.replace(/@@MATH_SLOT_(\d+)@@/g, (_, idx) => {
+      const slot = mathSlots[Number(idx)];
+      if (!slot) return '';
+      if (window.katex) {
+        try {
+          return window.katex.renderToString(slot.expr, {
+            displayMode: slot.display,
+            throwOnError: false,
+            strict: false,
+          });
+        } catch {
+          return escapeHtml(slot.raw);
+        }
+      }
+      return escapeHtml(slot.raw);
+    });
+  }
+
+  el.innerHTML = safeHtml;
   enhanceCodeBlocks(el);
+  enhanceTables(el);
+}
+
+// Protect LaTeX math ($$...$$, \[...\], \(...\), $...$) from marked while ignoring code blocks
+function extractMath(src) {
+  const codeSlots = [];
+  const mathSlots = [];
+
+  // 1. Temporarily mask fenced and inline code so $ inside code is untouched
+  let text = src.replace(/(```[\s\S]*?```|`[^`\n]+`)/g, (m) => {
+    const id = codeSlots.length;
+    codeSlots.push(m);
+    return `@@CODE_SLOT_${id}@@`;
+  });
+
+  const pushMath = (expr, display, raw) => {
+    const id = mathSlots.length;
+    mathSlots.push({ expr: expr.trim(), display, raw });
+    return `@@MATH_SLOT_${id}@@`;
+  };
+
+  // 2. Display math: $$...$$ and \[...\]
+  text = text.replace(/\$\$([\s\S]+?)\$\$/g, (m, expr) => pushMath(expr, true, m));
+  text = text.replace(/\\\[([\s\S]+?)\\\]/g, (m, expr) => pushMath(expr, true, m));
+
+  // 3. Inline math: \(...\) and $...$
+  text = text.replace(/\\\((.+?)\\\)/g, (m, expr) => pushMath(expr, false, m));
+  text = text.replace(/(^|[^\\$])\$(?!\s)((?:[^$\n]|\\\$)+?)(?<!\s)\$(?!\d)/g, (m, pre, expr) => {
+    return `${pre}${pushMath(expr, false, `$${expr}$`)}`;
+  });
+
+  // 4. Restore masked code blocks
+  text = text.replace(/@@CODE_SLOT_(\d+)@@/g, (_, idx) => codeSlots[Number(idx)] || '');
+
+  return { text, mathSlots };
 }
 
 function enhanceCodeBlocks(container) {
@@ -796,6 +853,13 @@ function enhanceCodeBlocks(container) {
     if (pre.parentElement?.classList.contains('code-block')) return;
     const codeEl = pre.querySelector('code');
     const langMatch = codeEl && codeEl.className.match(/language-(\S+)/);
+    if (codeEl && window.hljs) {
+      try {
+        window.hljs.highlightElement(codeEl);
+      } catch {
+        // Fallback to plain code text
+      }
+    }
     const wrap = document.createElement('div');
     wrap.className = 'code-block';
     const head = document.createElement('div');
@@ -804,6 +868,16 @@ function enhanceCodeBlocks(container) {
     pre.replaceWith(wrap);
     wrap.appendChild(head);
     wrap.appendChild(pre);
+  });
+}
+
+function enhanceTables(container) {
+  container.querySelectorAll('table').forEach((table) => {
+    if (table.parentElement?.classList.contains('table-wrap')) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    table.replaceWith(wrap);
+    wrap.appendChild(table);
   });
 }
 
