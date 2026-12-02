@@ -1,174 +1,257 @@
-// server.js — Express API + static frontend
+// server.js — Express API + SSE streaming + static frontend for direct AI chat
 require('dotenv').config();
 const path = require('path');
 const os = require('os');
 const express = require('express');
 const { v4: uuid } = require('uuid');
-const { Characters, Chats, Messages, Memory } = require('./db');
-const { streamChat, summarizeConversation } = require('./llm');
-
-const AUTO_SUMMARIZE_EVERY = 20;
+const { Chats, Messages, Settings } = require('./db');
+const {
+  getRuntimeConfig,
+  estimateContextUsage,
+  estimateTokens,
+  streamChat,
+  testConnection,
+} = require('./llm');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '4mb' }));
 
 const APP_TOKEN = (process.env.APP_TOKEN || '').trim();
 function auth(req, res, next) {
   if (!APP_TOKEN) return next();
   const header = req.get('Authorization') || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : req.query.token;
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
   if (token === APP_TOKEN) return next();
   res.status(401).json({ error: 'Tidak diizinkan. Masukkan token akses.' });
 }
+
 app.get('/api/auth-required', (req, res) => res.json({ required: !!APP_TOKEN }));
 app.use('/api', auth);
 
-app.get('/api/characters', (req, res) => res.json(Characters.all()));
-app.get('/api/characters/:id', (req, res) => {
-  const c = Characters.get(req.params.id);
-  c ? res.json(c) : res.status(404).json({ error: 'Tidak ditemukan' });
-});
-app.post('/api/characters', (req, res) => {
-  const b = req.body || {};
-  if (!b.name) return res.status(400).json({ error: 'nama wajib diisi' });
-  const char = Characters.create({
-    id: uuid(),
-    name: b.name, gender: b.gender || '', age: b.age || '', avatar: b.avatar || '',
-    persona: b.persona || '', scenario: b.scenario || '',
-    first_message: b.first_message || '', system_prompt: b.system_prompt || '',
-  });
-  res.status(201).json(char);
-});
-app.put('/api/characters/:id', (req, res) => {
-  if (!Characters.get(req.params.id)) return res.status(404).json({ error: 'Tidak ditemukan' });
-  res.json(Characters.update(req.params.id, req.body || {}));
-});
-app.delete('/api/characters/:id', (req, res) => {
-  Characters.remove(req.params.id);
-  res.json({ ok: true });
+// ── Runtime Settings (stored in SQLite, fallback to .env) ────────────────────
+const ALLOWED_SETTINGS = new Set([
+  'base_url', 'api_key', 'model_name',
+  'temperature', 'top_p', 'top_k',
+  'max_tokens', 'context_tokens',
+  'reply_language', 'system_prompt', 'thinking_format',
+]);
+
+app.get('/api/settings', (req, res) => {
+  res.json(getRuntimeConfig());
 });
 
-app.get('/api/characters/:id/chats', (req, res) => res.json(Chats.listByCharacter(req.params.id)));
+app.put('/api/settings', (req, res) => {
+  const body = req.body || {};
+  const updates = {};
+  for (const [k, v] of Object.entries(body)) {
+    if (ALLOWED_SETTINGS.has(k) && v !== undefined && v !== null) {
+      updates[k] = String(v).trim();
+    }
+  }
+  Settings.setMany(updates);
+  res.json(getRuntimeConfig());
+});
+
+// ── Connection & Models Probe ────────────────────────────────────────────────
+app.get('/api/test-connection', async (req, res) => {
+  const cfg = getRuntimeConfig();
+  if (!cfg.base_url || cfg.base_url.includes('your-colab-url')) {
+    return res.json({
+      ok: false,
+      unconfigured: true,
+      error: 'URL Colab (BASE_URL) belum diatur. Buka Pengaturan untuk menempelkan URL tunnel.',
+    });
+  }
+  try {
+    const result = await testConnection();
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err.message });
+  }
+});
+
+// ── Chats CRUD ───────────────────────────────────────────────────────────────
+app.get('/api/chats', (req, res) => {
+  res.json(Chats.list(req.query.q || ''));
+});
+
 app.post('/api/chats', (req, res) => {
-  const { characterId } = req.body || {};
-  const char = Characters.get(characterId);
-  if (!char) return res.status(404).json({ error: 'Karakter tidak ditemukan' });
-  const chat = Chats.create({ id: uuid(), character_id: characterId, title: 'Obrolan baru' });
-  if (char.first_message) Messages.add(chat.id, 'assistant', char.first_message);
+  const { title = 'Obrolan baru', system_prompt = '' } = req.body || {};
+  const chat = Chats.create({ id: uuid(), title, system_prompt });
   res.status(201).json(chat);
 });
-app.get('/api/chats/:chatId/messages', (req, res) => {
-  if (!Chats.get(req.params.chatId)) return res.status(404).json({ error: 'Chat not found' });
-  res.json(Messages.listByChat(req.params.chatId));
+
+app.patch('/api/chats/:chatId', (req, res) => {
+  const updated = Chats.update(req.params.chatId, req.body || {});
+  if (!updated) return res.status(404).json({ error: 'Obrolan tidak ditemukan' });
+  res.json(updated);
 });
+
 app.delete('/api/chats/:chatId', (req, res) => {
   Chats.remove(req.params.chatId);
   res.json({ ok: true });
 });
 
-app.post('/api/chats/:chatId/send', async (req, res) => {
+app.get('/api/chats/:chatId/messages', (req, res) => {
   const chat = Chats.get(req.params.chatId);
-  if (!chat) return res.status(404).json({ error: 'Chat tidak ditemukan' });
-  const char = Characters.get(chat.character_id);
-  if (!char) return res.status(404).json({ error: 'Karakter tidak ditemukan' });
+  if (!chat) return res.status(404).json({ error: 'Obrolan tidak ditemukan' });
+  const messages = Messages.listByChat(chat.id);
+  const context = estimateContextUsage(messages, chat.system_prompt);
+  res.json({ chat, messages, context });
+});
 
-  const userMessage = (req.body?.message || '').trim();
-  if (!userMessage) return res.status(400).json({ error: 'pesan wajib diisi' });
-  const thinking = req.body?.thinking !== false; // default on unless explicitly disabled
-
-  Messages.add(chat.id, 'user', userMessage);
-  const history = Messages.listByChat(chat.id).map(m => ({ role: m.role, content: m.content }));
-  const memory = Memory.get(char.id);
-
-  if (history.filter(m => m.role === 'user').length === 1) {
-    Chats.setTitle(chat.id, userMessage.slice(0, 60) + (userMessage.length > 60 ? '…' : ''));
+// Edit a user message and truncate everything after it
+app.put('/api/chats/:chatId/messages/:msgId', (req, res) => {
+  const chat = Chats.get(req.params.chatId);
+  if (!chat) return res.status(404).json({ error: 'Obrolan tidak ditemukan' });
+  const msgId = Number(req.params.msgId);
+  const msg = Messages.get(msgId);
+  if (!msg || msg.chat_id !== chat.id) {
+    return res.status(404).json({ error: 'Pesan tidak ditemukan' });
   }
+  const content = (req.body?.content || '').trim();
+  if (!content) return res.status(400).json({ error: 'Pesan tidak boleh kosong' });
+
+  Messages.updateContent(msgId, content);
+  Messages.removeAfter(chat.id, msgId);
+  res.json({ ok: true, id: msgId, content });
+});
+
+// Helper: extract inline <think>...</think> if model emitted tags inside content
+function splitInlineThink(rawContent, existingReasoning) {
+  if (existingReasoning) {
+    return { reasoning: existingReasoning.trim(), content: (rawContent || '').trim() };
+  }
+  const text = rawContent || '';
+  const closed = text.match(/^[\s\S]*?<think>([\s\S]*?)<\/think>([\s\S]*)$/);
+  if (closed) {
+    return { reasoning: closed[1].trim(), content: closed[2].trim() };
+  }
+  const open = text.match(/^[\s\S]*?<think>([\s\S]*)$/);
+  if (open) {
+    return { reasoning: open[1].trim(), content: '' };
+  }
+  return { reasoning: '', content: text.trim() };
+}
+
+// Shared SSE streaming runner for both /send and /regenerate
+async function runStreamResponse(req, res, chat, { thinking = true, userMessageId = null } = {}) {
+  const history = Messages.listByChat(chat.id).map(m => ({ role: m.role, content: m.content }));
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
+    'Cache-Control': 'no-cache, no-transform',
     'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no',
   });
-  const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
-  let full = '';
+  const send = (event, data) => {
+    if (!res.writableEnded) {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    }
+  };
+
+  const abortController = new AbortController();
+  let clientClosed = false;
+  req.on('close', () => {
+    clientClosed = true;
+    abortController.abort(new Error('Client disconnected'));
+  });
+
+  let rawContent = '';
+  let rawReasoning = '';
+  const startedAt = Date.now();
+  let firstChunkAt = null;
+
   try {
-    for await (const chunk of streamChat(char, history, memory, { thinking })) {
-      full += chunk;
-      send('token', { t: chunk });
+    for await (const chunk of streamChat(history, {
+      chatSystemPrompt: chat.system_prompt,
+      thinking,
+      signal: abortController.signal,
+    })) {
+      if (firstChunkAt === null) firstChunkAt = Date.now();
+      if (chunk.type === 'reasoning') {
+        rawReasoning += chunk.text;
+        send('reasoning', { t: chunk.text });
+      } else {
+        rawContent += chunk.text;
+        send('token', { t: chunk.text });
+      }
     }
-    const messageId = Messages.add(chat.id, 'assistant', full || '(tidak ada balasan)');
-    send('done', { messageId, content: full });
 
-    const total = Messages.listByChat(chat.id).length;
-    if (total > 0 && total % AUTO_SUMMARIZE_EVERY === 0) {
-      summarizeIntoMemory(char, chat.id).catch(e => console.error('auto-ringkas:', e.message));
-    }
+    const elapsedSec = Math.max(0.05, (Date.now() - (firstChunkAt || startedAt)) / 1000);
+    const totalTokens = estimateTokens(rawContent + rawReasoning);
+    const tokensPerSec = totalTokens > 0 ? Number((totalTokens / elapsedSec).toFixed(1)) : null;
+
+    const { reasoning, content } = splitInlineThink(rawContent, rawReasoning);
+    const finalContent = content || (reasoning ? '(hanya proses berpikir, tanpa jawaban akhir)' : '(tidak ada balasan)');
+    const messageId = Messages.add(chat.id, 'assistant', finalContent, { reasoning, tokensPerSec });
+
+    const updatedMsgs = Messages.listByChat(chat.id);
+    const context = estimateContextUsage(updatedMsgs, chat.system_prompt);
+
+    send('done', {
+      messageId,
+      userMessageId,
+      content: finalContent,
+      reasoning,
+      tokensPerSec,
+      context,
+      title: Chats.get(chat.id)?.title,
+    });
   } catch (err) {
-    console.error('kesalahan stream:', err.message);
-    if (full) Messages.add(chat.id, 'assistant', full);
-    send('error', { error: err.message });
+    const isAbort = clientClosed || err.name === 'AbortError' || abortController.signal.aborted;
+    const { reasoning, content } = splitInlineThink(rawContent, rawReasoning);
+
+    if (content || reasoning) {
+      Messages.add(chat.id, 'assistant', content || '(dihentikan)', { reasoning });
+    }
+    if (!isAbort) {
+      console.error('Kesalahan stream:', err.message);
+      send('error', { error: err.message });
+    }
   } finally {
-    res.end();
+    if (!res.writableEnded) res.end();
   }
-});
-
-async function summarizeIntoMemory(char, chatId) {
-  const history = Messages.listByChat(chatId).map(m => ({ role: m.role, content: m.content }));
-  if (history.length < 2) return { summary: '', facts: [] };
-
-  const { summary, facts } = await summarizeConversation(char, history);
-  const mem = Memory.get(char.id);
-  if (summary) mem.summaries.push(summary);
-  for (const f of facts) {
-    if (f && !mem.facts.includes(f)) mem.facts.push(f);
-  }
-  mem.summaries = mem.summaries.slice(-10);
-  mem.facts = mem.facts.slice(-40);
-  Memory.save(char.id, mem);
-  return { summary, facts };
 }
 
-app.get('/api/characters/:id/memory', (req, res) => {
-  if (!Characters.get(req.params.id)) return res.status(404).json({ error: 'Not found' });
-  res.json(Memory.get(req.params.id));
-});
-app.put('/api/characters/:id/memory', (req, res) => {
-  if (!Characters.get(req.params.id)) return res.status(404).json({ error: 'Not found' });
-  const facts = Array.isArray(req.body?.facts) ? req.body.facts : [];
-  const summaries = Array.isArray(req.body?.summaries) ? req.body.summaries : [];
-  res.json(Memory.save(req.params.id, { facts, summaries }));
-});
-app.post('/api/chats/:chatId/summarize', async (req, res) => {
+app.post('/api/chats/:chatId/send', async (req, res) => {
   const chat = Chats.get(req.params.chatId);
-  if (!chat) return res.status(404).json({ error: 'Chat tidak ditemukan' });
-  const char = Characters.get(chat.character_id);
-  if (!char) return res.status(404).json({ error: 'Karakter tidak ditemukan' });
-  try {
-    const result = await summarizeIntoMemory(char, chat.id);
-    res.json({ ok: true, ...result, memory: Memory.get(char.id) });
-  } catch (err) {
-    res.status(502).json({ ok: false, error: err.message });
+  if (!chat) return res.status(404).json({ error: 'Obrolan tidak ditemukan' });
+
+  const userMessage = (req.body?.message || '').trim();
+  if (!userMessage) return res.status(400).json({ error: 'Pesan wajib diisi' });
+  const thinking = req.body?.thinking !== false;
+
+  const userMessageId = Messages.add(chat.id, 'user', userMessage);
+
+  // Auto-title on first user message
+  const existingUserMsgs = Messages.listByChat(chat.id).filter(m => m.role === 'user');
+  if (existingUserMsgs.length === 1 && (!chat.title || chat.title === 'Obrolan baru')) {
+    const cleanTitle = userMessage.replace(/\s+/g, ' ').slice(0, 56) + (userMessage.length > 56 ? '…' : '');
+    Chats.setTitle(chat.id, cleanTitle);
   }
+
+  await runStreamResponse(req, res, Chats.get(chat.id), { thinking, userMessageId });
 });
 
-app.get('/api/test-connection', async (req, res) => {
-  try {
-    const gen = streamChat(
-      { name: 'Test', persona: '', scenario: '', system_prompt: '' },
-      [{ role: 'user', content: 'Say "ok".' }]
-    );
-    let out = '';
-    for await (const c of gen) { out += c; if (out.length > 20) break; }
-    res.json({ ok: true, sample: out.trim() });
-  } catch (err) {
-    res.status(502).json({ ok: false, error: err.message });
+app.post('/api/chats/:chatId/regenerate', async (req, res) => {
+  const chat = Chats.get(req.params.chatId);
+  if (!chat) return res.status(404).json({ error: 'Obrolan tidak ditemukan' });
+
+  const last = Messages.lastByChat(chat.id);
+  if (last && last.role === 'assistant') {
+    Messages.remove(last.id);
   }
+  const hasUser = Messages.listByChat(chat.id).some(m => m.role === 'user');
+  if (!hasUser) return res.status(400).json({ error: 'Tidak ada pesan untuk diulang' });
+
+  const thinking = req.body?.thinking !== false;
+  await runStreamResponse(req, res, chat, { thinking });
 });
 
-// Serve the browser builds of markdown/sanitizer libs straight from node_modules
-// — no bundler needed, just plain <script> tags pointed at these paths.
+// Serve browser builds of markdown/sanitizer libs straight from node_modules
 app.use('/vendor/marked', express.static(path.join(__dirname, 'node_modules/marked/lib')));
 app.use('/vendor/dompurify', express.static(path.join(__dirname, 'node_modules/dompurify/dist')));
 
@@ -187,10 +270,9 @@ function lanIps() {
 }
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`\n  AIChat Pro berjalan:`);
-  console.log(`   Lokal:   http://localhost:${PORT}`);
+  console.log(`\n  AIChat With Colab berjalan:`);
+  console.log(`   Lokal:    http://localhost:${PORT}`);
   const ips = lanIps();
   if (ips.length) ips.forEach(ip => console.log(`   Jaringan: http://${ip}:${PORT}`));
-  else console.log(`   Jaringan: (IP LAN tidak ditemukan)`);
-  console.log(`   Auth:    ${APP_TOKEN ? 'AKTIF (token diperlukan)' : 'NONAKTIF (terbuka — atur APP_TOKEN di .env untuk mengaktifkan)'}\n`);
+  console.log(`   Auth:     ${APP_TOKEN ? 'AKTIF (token diperlukan)' : 'NONAKTIF (terbuka — atur APP_TOKEN di .env)'}\n`);
 });

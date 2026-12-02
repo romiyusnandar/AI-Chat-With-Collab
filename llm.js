@@ -1,124 +1,154 @@
-// llm.js — talks to any OpenAI-compatible endpoint, with streaming + summarize
+// llm.js — OpenAI-compatible LLM client with runtime settings, streaming, reasoning support, and abort
+const { Settings } = require('./db');
+
 const estimateTokens = (text) => Math.ceil((text || '').length / 4);
-// Reply language, configurable via .env (REPLY_LANGUAGE). Default: Indonesian.
-// Special value "auto" (or "match") makes the character mirror the user's language.
-function languageRule() {
-  const lang = (process.env.REPLY_LANGUAGE || 'Indonesian').trim();
-  if (/^(auto|match)$/i.test(lang)) {
-    return 'Reply in the same language the user is writing in.';
-  }
-  return `Always write your replies in ${lang}, even if the user writes in another language. Keep proper nouns and quoted text as-is.`;
+
+const DEFAULTS = {
+  base_url: () => (process.env.BASE_URL || '').trim(),
+  api_key: () => (process.env.LLM_API_KEY || 'sk-colab-local').trim(),
+  model_name: () => (process.env.MODEL_NAME || 'colab-llm').trim(),
+  temperature: () => Number(process.env.TEMPERATURE ?? 0.7),
+  top_p: () => Number(process.env.TOP_P ?? 0.9),
+  top_k: () => Number(process.env.TOP_K ?? 40),
+  max_tokens: () => Number(process.env.MAX_TOKENS ?? 4096),
+  context_tokens: () => Number(process.env.CONTEXT_TOKENS ?? 12000),
+  reply_language: () => (process.env.REPLY_LANGUAGE || 'auto').trim(),
+  system_prompt: () => (process.env.SYSTEM_PROMPT || '').trim(),
+  thinking_format: () => (process.env.THINKING_FORMAT || 'auto').trim(), // 'auto' | 'qwen3' | 'off'
+};
+
+function getRuntimeConfig() {
+  const saved = Settings.getAll();
+  const str = (key) => (saved[key] !== undefined ? saved[key].trim() : DEFAULTS[key]());
+  const num = (key) => {
+    if (saved[key] !== undefined && saved[key] !== '') {
+      const n = Number(saved[key]);
+      if (Number.isFinite(n)) return n;
+    }
+    return DEFAULTS[key]();
+  };
+
+  return {
+    base_url: str('base_url').replace(/\/+$/, ''),
+    api_key: str('api_key') || 'sk-colab-local',
+    model_name: str('model_name') || 'colab-llm',
+    temperature: num('temperature'),
+    top_p: num('top_p'),
+    top_k: num('top_k'),
+    max_tokens: num('max_tokens'),
+    context_tokens: num('context_tokens'),
+    reply_language: str('reply_language') || 'auto',
+    system_prompt: str('system_prompt'),
+    thinking_format: str('thinking_format') || 'auto',
+  };
 }
 
-function buildSystemPrompt(char, memory = null) {
+function buildSystemPrompt(chatSystemPrompt = '', cfg = getRuntimeConfig()) {
   const parts = [];
-  const g = char.gender ? ` You are ${char.gender}.` : '';
-  const a = char.age ? ` You are ${char.age} years old.` : '';
-  parts.push(`You are ${char.name}.${g}${a} Stay in character at all times.`);
-  if (char.persona)        parts.push(`\n## Personality & Description\n${char.persona}`);
-  if (char.scenario)       parts.push(`\n## Current Scenario\n${char.scenario}`);
-  if (char.system_prompt)  parts.push(`\n## Additional Instructions\n${char.system_prompt}`);
-  if (memory && memory.facts && memory.facts.length) {
-    parts.push(`\n## Things You Remember\n${memory.facts.map(f => `- ${f}`).join('\n')}`);
+  const basePrompt = (chatSystemPrompt || '').trim() || cfg.system_prompt;
+  if (basePrompt) {
+    parts.push(basePrompt);
+  } else {
+    parts.push('You are a helpful, accurate, and concise AI assistant.');
   }
-  if (memory && memory.summaries && memory.summaries.length) {
-    const recent = memory.summaries.slice(-3);
-    parts.push(`\n## Story So Far (earlier conversations)\n${recent.map(s => `- ${s}`).join('\n')}`);
+
+  const lang = (cfg.reply_language || 'auto').trim();
+  if (lang && !/^(auto|match)$/i.test(lang)) {
+    parts.push(`Always reply in ${lang}, unless the user explicitly asks for another language.`);
   }
-  parts.push(
-    `\n## Rules\n` +
-    `- ${languageRule()}\n` +
-    `- Only speak and act as ${char.name}. Never write the user's dialogue, actions, or thoughts.\n` +
-    `- Do not mention being an AI or language model. Stay in character.\n`
-  );
-  return parts.join('\n');
+  return parts.join('\n\n');
 }
 
-function buildMessages(char, history, memory = null, tokenBudget = Number(process.env.CONTEXT_TOKENS ?? 6000), thinking = true) {
-  const system = buildSystemPrompt(char, memory);
+function buildMessages(history, { chatSystemPrompt = '', thinking = true, cfg = getRuntimeConfig() } = {}) {
+  const system = buildSystemPrompt(chatSystemPrompt, cfg);
+  const tokenBudget = Math.max(512, cfg.context_tokens || 12000);
   let budget = tokenBudget - estimateTokens(system);
   const kept = [];
+
   for (let i = history.length - 1; i >= 0; i--) {
-    const t = estimateTokens(history[i].content);
-    if (budget - t < 0) break;
+    const content = history[i].content || '';
+    const t = estimateTokens(content);
+    if (budget - t < 0 && kept.length > 0) break;
     budget -= t;
-    kept.unshift({ role: history[i].role, content: history[i].content });
+    kept.unshift({ role: history[i].role, content });
   }
 
-  // The model (Qwen3-family) supports a per-turn hybrid-thinking switch via a
-  // trailing /think or /no_think marker in the latest user turn — this works
-  // through the Ollama -> LiteLLM -> Cloudflare tunnel chain unmodified,
-  // unlike an extra API param that the proxy layers might drop.
-  for (let i = kept.length - 1; i >= 0; i--) {
-    if (kept[i].role === 'user') {
-      kept[i] = { ...kept[i], content: `${kept[i].content} ${thinking ? '/think' : '/no_think'}` };
-      break;
+  // Only append /think or /no_think when user explicitly chooses Qwen3 hybrid format
+  if (cfg.thinking_format === 'qwen3') {
+    for (let i = kept.length - 1; i >= 0; i--) {
+      if (kept[i].role === 'user') {
+        kept[i] = { ...kept[i], content: `${kept[i].content} ${thinking ? '/think' : '/no_think'}` };
+        break;
+      }
     }
   }
 
   return [{ role: 'system', content: system }, ...kept];
 }
 
-// Splits a raw model reply into its <think>...</think> reasoning (if any) and
-// the visible answer. Handles a still-open <think> block for live streaming.
-function splitThinking(raw) {
-  const text = raw || '';
-  const closed = text.match(/^([\s\S]*?)<think>([\s\S]*?)<\/think>([\s\S]*)$/);
-  if (closed) {
-    return { before: closed[1], thinking: closed[2].trim(), answer: closed[3].trim(), open: false };
-  }
-  const open = text.match(/^([\s\S]*?)<think>([\s\S]*)$/);
-  if (open) {
-    return { before: open[1], thinking: open[2], answer: '', open: true };
-  }
-  return { before: '', thinking: '', answer: text.trim(), open: false };
+function estimateContextUsage(history, chatSystemPrompt = '') {
+  const cfg = getRuntimeConfig();
+  const system = buildSystemPrompt(chatSystemPrompt, cfg);
+  let used = estimateTokens(system);
+  for (const m of history) used += estimateTokens(m.content || '');
+  return { used, limit: cfg.context_tokens || 12000 };
 }
 
-function modelParams() {
+function requireEndpoint(cfg = getRuntimeConfig()) {
+  if (!cfg.base_url || cfg.base_url.includes('your-colab-url')) {
+    throw new Error('URL Colab (BASE_URL) belum diatur. Buka Pengaturan untuk menempelkan URL tunnel kamu.');
+  }
   return {
-    temperature: Number(process.env.TEMPERATURE ?? 0.8),
-    top_p: Number(process.env.TOP_P ?? 0.9),
-    top_k: Number(process.env.TOP_K ?? 40),
-    max_tokens: Number(process.env.MAX_TOKENS ?? 800),
+    baseUrl: cfg.base_url,
+    chatUrl: `${cfg.base_url}/v1/chat/completions`,
+    modelsUrl: `${cfg.base_url}/v1/models`,
+    apiKey: cfg.api_key,
+    model: cfg.model_name,
   };
 }
 
-function endpointAndAuth() {
-  const base = (process.env.BASE_URL || '').replace(/\/$/, '');
-  if (!base || base.includes('your-colab-url')) {
-    throw new Error('BASE_URL belum dikonfigurasi. Atur di .env sesuai URL Colab/LiteLLM kamu.');
-  }
-  return {
-    url: `${base}/v1/chat/completions`,
-    apiKey: process.env.LLM_API_KEY || 'sk-colab-local',
-    model: process.env.MODEL_NAME || 'character1',
-  };
-}
+/**
+ * Streams chat completions from any OpenAI-compatible endpoint.
+ * Yields structured events: { type: 'reasoning' | 'content', text: string }
+ */
+async function* streamChat(history, { chatSystemPrompt = '', thinking = true, signal = null } = {}) {
+  const cfg = getRuntimeConfig();
+  const { chatUrl, apiKey, model } = requireEndpoint(cfg);
 
-async function* streamChat(char, history, memory = null, { thinking = true } = {}) {
-  const { url, apiKey, model } = endpointAndAuth();
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 120000);
+  const timeout = setTimeout(() => controller.abort(new Error('Request timeout (180s)')), 180000);
+  const onExternalAbort = () => controller.abort(signal?.reason || new Error('Dibatalkan pengguna'));
+  if (signal) {
+    if (signal.aborted) onExternalAbort();
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const body = {
+    model,
+    stream: true,
+    messages: buildMessages(history, { chatSystemPrompt, thinking, cfg }),
+    temperature: cfg.temperature,
+    top_p: cfg.top_p,
+    max_tokens: cfg.max_tokens,
+  };
+
+  if (cfg.top_k > 0) body.top_k = cfg.top_k;
+  if (cfg.thinking_format !== 'off') body.think = thinking;
 
   try {
-    const res = await fetch(url, {
+    const res = await fetch(chatUrl, {
       method: 'POST',
       signal: controller.signal,
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model,
-        stream: true,
-        messages: buildMessages(char, history, memory, undefined, thinking),
-        // Some Ollama/vLLM builds also honor this directly for hybrid-thinking
-        // models; harmless if the proxy strips unknown fields.
-        think: thinking,
-        ...modelParams(),
-      }),
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
     });
 
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
-      throw new Error(`LLM ${res.status}: ${txt.slice(0, 200) || res.statusText}`);
+      throw new Error(`Endpoint LLM merespons ${res.status}: ${txt.slice(0, 240) || res.statusText}`);
     }
 
     const reader = res.body.getReader();
@@ -131,6 +161,7 @@ async function* streamChat(char, history, memory = null, { thinking = true } = {
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop();
+
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed.startsWith('data:')) continue;
@@ -138,59 +169,73 @@ async function* streamChat(char, history, memory = null, { thinking = true } = {
         if (payload === '[DONE]') return;
         try {
           const json = JSON.parse(payload);
-          const delta = json.choices?.[0]?.delta?.content;
-          if (delta) yield delta;
-        } catch {}
+          const delta = json.choices?.[0]?.delta;
+          if (!delta) continue;
+
+          const reasoningChunk = delta.reasoning_content ?? delta.reasoning;
+          if (reasoningChunk) yield { type: 'reasoning', text: reasoningChunk };
+
+          if (delta.content) yield { type: 'content', text: delta.content };
+        } catch {
+          // Ignore malformed SSE keep-alive chunks
+        }
       }
     }
+  } finally {
+    clearTimeout(timeout);
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+async function testConnection() {
+  const cfg = getRuntimeConfig();
+  const { modelsUrl, apiKey, model } = requireEndpoint(cfg);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  const started = Date.now();
+
+  try {
+    const res = await fetch(modelsUrl, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { 'Authorization': `Bearer ${apiKey}` },
+    });
+
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      const models = Array.isArray(data?.data) ? data.data.map(m => m.id).filter(Boolean) : [];
+      return {
+        ok: true,
+        latencyMs: Date.now() - started,
+        activeModel: model,
+        models,
+      };
+    }
+
+    // Fallback: some proxies don't expose /v1/models, try a 1-token ping
+    const gen = streamChat([{ role: 'user', content: 'Hi' }], { thinking: false, signal: controller.signal });
+    let sample = '';
+    for await (const chunk of gen) {
+      if (chunk.type === 'content') sample += chunk.text;
+      if (sample.length >= 8) break;
+    }
+    return {
+      ok: true,
+      latencyMs: Date.now() - started,
+      activeModel: model,
+      models: [model],
+    };
   } finally {
     clearTimeout(timeout);
   }
 }
 
-async function complete(messages, { maxTokens = 500 } = {}) {
-  const { url, apiKey, model } = endpointAndAuth();
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-    body: JSON.stringify({ model, stream: false, messages, temperature: 0.3, max_tokens: maxTokens }),
-  });
-  if (!res.ok) throw new Error(`LLM ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content || '';
-}
-
-async function summarizeConversation(char, history) {
-  const transcript = history
-    .map(m => `${m.role === 'user' ? 'User' : char.name}: ${m.content}`)
-    .join('\n');
-
-  const prompt = [
-    {
-      role: 'system',
-      content:
-        'You compress roleplay conversations into memory. Respond with ONLY a JSON ' +
-        'object, no prose, no markdown fences. Shape: ' +
-        '{"summary": "2-4 sentence recap of what happened", ' +
-        '"facts": ["short durable facts about the user or relationship worth remembering"]}. ' +
-        'Keep facts concise and only include things that would matter in future chats. ' +
-        `Write the summary and facts text in this language: ${(process.env.REPLY_LANGUAGE || 'Indonesian').trim()}.`
-    },
-    { role: 'user', content: `Conversation between the User and ${char.name}:\n\n${transcript} /no_think` },
-  ];
-
-  const raw = await complete(prompt, { maxTokens: 500 });
-  const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/```json|```/g, '').trim();
-  const match = cleaned.match(/\{[\s\S]*\}/);
-  try {
-    const parsed = JSON.parse(match ? match[0] : cleaned);
-    return {
-      summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
-      facts: Array.isArray(parsed.facts) ? parsed.facts.filter(f => typeof f === 'string').map(f => f.trim()) : [],
-    };
-  } catch {
-    return { summary: cleaned.slice(0, 400), facts: [] };
-  }
-}
-
-module.exports = { streamChat, complete, summarizeConversation, buildSystemPrompt, buildMessages, splitThinking, estimateTokens };
+module.exports = {
+  getRuntimeConfig,
+  buildSystemPrompt,
+  buildMessages,
+  estimateContextUsage,
+  estimateTokens,
+  streamChat,
+  testConnection,
+};
