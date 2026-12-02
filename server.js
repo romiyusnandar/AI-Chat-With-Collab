@@ -154,9 +154,11 @@ async function runStreamResponse(req, res, chat, { thinking = true, userMessageI
 
   const abortController = new AbortController();
   let clientClosed = false;
-  req.on('close', () => {
-    clientClosed = true;
-    abortController.abort(new Error('Client disconnected'));
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      abortController.abort(new Error('Client disconnected'));
+    }
   });
 
   let rawContent = '';
