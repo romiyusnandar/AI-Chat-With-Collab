@@ -124,15 +124,15 @@ function splitInlineThink(rawContent, existingReasoning) {
     return { reasoning: existingReasoning.trim(), content: (rawContent || '').trim() };
   }
   const text = rawContent || '';
-  const paired = text.match(/^[\s\S]*?<(?:think|thought)>([\s\S]*?)<\/(?:think|thought)>([\s\S]*)$/);
+  const paired = text.match(/^[\s\S]*?<(?:think|thinking|thought)>([\s\S]*?)<\/(?:think|thinking|thought)>([\s\S]*)$/);
   if (paired) {
     return { reasoning: paired[1].trim(), content: paired[2].trim() };
   }
-  const closingOnly = text.match(/^([\s\S]*?)<\/(?:think|thought)>([\s\S]*)$/);
+  const closingOnly = text.match(/^([\s\S]*?)<\/(?:think|thinking|thought)>([\s\S]*)$/);
   if (closingOnly) {
     return { reasoning: closingOnly[1].trim(), content: closingOnly[2].trim() };
   }
-  const open = text.match(/^[\s\S]*?<(?:think|thought)>([\s\S]*)$/);
+  const open = text.match(/^[\s\S]*?<(?:think|thinking|thought)>([\s\S]*)$/);
   if (open) {
     return { reasoning: open[1].trim(), content: '' };
   }

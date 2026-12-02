@@ -764,11 +764,11 @@ function setAssistantFooterMeta(row, tokensPerSec) {
 
 function splitThinkingClient(raw) {
   const text = raw || '';
-  const paired = text.match(/^([\s\S]*?)<(?:think|thought)>([\s\S]*?)<\/(?:think|thought)>([\s\S]*)$/);
+  const paired = text.match(/^([\s\S]*?)<(?:think|thinking|thought)>([\s\S]*?)<\/(?:think|thinking|thought)>([\s\S]*)$/);
   if (paired) return { thinking: paired[2].trim(), answer: paired[3].trim(), open: false };
-  const closingOnly = text.match(/^([\s\S]*?)<\/(?:think|thought)>([\s\S]*)$/);
+  const closingOnly = text.match(/^([\s\S]*?)<\/(?:think|thinking|thought)>([\s\S]*)$/);
   if (closingOnly) return { thinking: closingOnly[1].trim(), answer: closingOnly[2].trim(), open: false };
-  const open = text.match(/^([\s\S]*?)<(?:think|thought)>([\s\S]*)$/);
+  const open = text.match(/^([\s\S]*?)<(?:think|thinking|thought)>([\s\S]*)$/);
   if (open) return { thinking: open[2], answer: '', open: true };
   return { thinking: '', answer: text, open: false };
 }
