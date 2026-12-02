@@ -118,17 +118,21 @@ app.put('/api/chats/:chatId/messages/:msgId', (req, res) => {
   res.json({ ok: true, id: msgId, content });
 });
 
-// Helper: extract inline <think>...</think> if model emitted tags inside content
+// Helper: extract inline <think>...</think> (including implicit opening tag where only </think> is emitted)
 function splitInlineThink(rawContent, existingReasoning) {
   if (existingReasoning) {
     return { reasoning: existingReasoning.trim(), content: (rawContent || '').trim() };
   }
   const text = rawContent || '';
-  const closed = text.match(/^[\s\S]*?<think>([\s\S]*?)<\/think>([\s\S]*)$/);
-  if (closed) {
-    return { reasoning: closed[1].trim(), content: closed[2].trim() };
+  const paired = text.match(/^[\s\S]*?<(?:think|thought)>([\s\S]*?)<\/(?:think|thought)>([\s\S]*)$/);
+  if (paired) {
+    return { reasoning: paired[1].trim(), content: paired[2].trim() };
   }
-  const open = text.match(/^[\s\S]*?<think>([\s\S]*)$/);
+  const closingOnly = text.match(/^([\s\S]*?)<\/(?:think|thought)>([\s\S]*)$/);
+  if (closingOnly) {
+    return { reasoning: closingOnly[1].trim(), content: closingOnly[2].trim() };
+  }
+  const open = text.match(/^[\s\S]*?<(?:think|thought)>([\s\S]*)$/);
   if (open) {
     return { reasoning: open[1].trim(), content: '' };
   }

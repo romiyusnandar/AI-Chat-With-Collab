@@ -743,11 +743,19 @@ input[type="range"] {
 
 /* Collapsible Thinking Block */
 .think-box {
-  margin-bottom: 10px;
+  margin-bottom: 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--sidebar);
   overflow: hidden;
+  transition: opacity 220ms ease, border-color 220ms ease, background 220ms ease;
+}
+.think-box.done:not(.open) {
+  background: rgba(20, 23, 31, 0.55);
+  border-color: rgba(40, 46, 61, 0.7);
+}
+.think-box.done:not(.open):hover {
+  border-color: var(--border-strong);
 }
 .think-toggle {
   width: 100%;
@@ -766,28 +774,55 @@ input[type="range"] {
   transition: color 140ms ease, background 140ms ease;
 }
 .think-toggle:hover { background: var(--surface); color: var(--text); }
+.think-action {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--muted);
+  opacity: 0.85;
+}
 .think-toggle .chevron {
   width: 14px;
   height: 14px;
-  margin-left: auto;
   transition: transform 160ms ease;
 }
 .think-box.open .think-toggle .chevron,
 .think-box.streaming .think-toggle .chevron { transform: rotate(180deg); }
+.think-box.streaming {
+  border-color: rgba(216, 167, 92, 0.35);
+}
 .think-box.streaming .think-toggle { color: var(--accent); }
+
 .think-body {
-  display: none;
-  padding: 8px 12px 11px;
+  padding: 8px 12px 10px;
   border-top: 1px solid var(--border);
   color: var(--muted);
-  font-size: 12.8px;
+  font-size: 12.5px;
   line-height: 1.55;
   white-space: pre-wrap;
-  max-height: 280px;
-  overflow-y: auto;
+  transition: opacity 220ms ease;
 }
-.think-box.open .think-body,
-.think-box.streaming .think-body { display: block; }
+/* Collapsed state after answer arrives: dimmed + latest 2 lines from the bottom */
+.think-box.done:not(.open) .think-body {
+  display: block;
+  max-height: 3.1em;
+  overflow: hidden;
+  white-space: pre-wrap;
+  opacity: 0.6;
+  border-top: none;
+  padding: 0;
+  margin: 0 12px 9px;
+  cursor: pointer;
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.35) 0%, #000 32%, #000 100%);
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.35) 0%, #000 32%, #000 100%);
+}
+/* Streaming or expanded state: full scrollable text */
+.think-box.streaming .think-body,
+.think-box.open .think-body {
+  display: block;
+  max-height: 320px;
+  overflow-y: auto;
+  opacity: 0.92;
+}
 
 /* Typing / Streaming Indicator */
 .msg-card.typing .msg-content:empty::before {

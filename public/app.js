@@ -507,9 +507,20 @@ $('send-btn').onclick = () => sendMessage();
 
 // ── Smart Scroll ─────────────────────────────────────────────────────────────
 const msgViewport = $('messages');
+let lastScrollTop = 0;
+let programmaticScroll = false;
+
 msgViewport.addEventListener('scroll', () => {
-  const distanceFromBottom = msgViewport.scrollHeight - msgViewport.scrollTop - msgViewport.clientHeight;
-  autoScrollPinned = distanceFromBottom < 80;
+  const st = msgViewport.scrollTop;
+  const distanceFromBottom = msgViewport.scrollHeight - st - msgViewport.clientHeight;
+  if (!programmaticScroll) {
+    if (st < lastScrollTop - 4) {
+      autoScrollPinned = false;
+    } else if (distanceFromBottom < 60) {
+      autoScrollPinned = true;
+    }
+  }
+  lastScrollTop = st;
   $('scroll-bottom-btn').classList.toggle('hidden', autoScrollPinned || !msgViewport.children.length);
 });
 $('scroll-bottom-btn').onclick = () => {
@@ -518,7 +529,11 @@ $('scroll-bottom-btn').onclick = () => {
 };
 function scrollDown(force = false) {
   if (force || autoScrollPinned) {
+    programmaticScroll = true;
     msgViewport.scrollTop = msgViewport.scrollHeight;
+    lastScrollTop = msgViewport.scrollTop;
+    $('scroll-bottom-btn').classList.add('hidden');
+    requestAnimationFrame(() => { programmaticScroll = false; });
   }
 }
 
@@ -576,6 +591,8 @@ async function streamIntoAssistantBubble(endpoint, payload, userRow = null) {
   const row = addBubble({ role: 'assistant', content: '', reasoning: '', isLast: true });
   const card = row.querySelector('.msg-card');
   card.classList.add('typing');
+  autoScrollPinned = true;
+  scrollDown(true);
 
   let rawContent = '';
   let rawReasoning = '';
@@ -652,6 +669,7 @@ async function streamIntoAssistantBubble(endpoint, payload, userRow = null) {
             thinkElapsed,
           });
           setAssistantFooterMeta(row, data.tokensPerSec);
+          scrollDown(false);
           if (data.context) updateContextMeter(data.context);
           if (data.title && currentChat) {
             currentChat.title = data.title;
@@ -698,9 +716,10 @@ function addBubble({ id = '', role, content = '', reasoning = '', tokensPerSec =
     row.innerHTML = `
       <div class="msg-card">
         <div class="think-box hidden">
-          <button type="button" class="think-toggle">
+          <button type="button" class="think-toggle" aria-expanded="false">
             ${ICONS.spark}
             <span class="think-label">Proses berpikir</span>
+            <span class="think-action">Lihat</span>
             ${ICONS.chevron}
           </button>
           <div class="think-body"></div>
@@ -745,9 +764,11 @@ function setAssistantFooterMeta(row, tokensPerSec) {
 
 function splitThinkingClient(raw) {
   const text = raw || '';
-  const closed = text.match(/^([\s\S]*?)<think>([\s\S]*?)<\/think>([\s\S]*)$/);
-  if (closed) return { thinking: closed[2].trim(), answer: closed[3].trim(), open: false };
-  const open = text.match(/^([\s\S]*?)<think>([\s\S]*)$/);
+  const paired = text.match(/^([\s\S]*?)<(?:think|thought)>([\s\S]*?)<\/(?:think|thought)>([\s\S]*)$/);
+  if (paired) return { thinking: paired[2].trim(), answer: paired[3].trim(), open: false };
+  const closingOnly = text.match(/^([\s\S]*?)<\/(?:think|thought)>([\s\S]*)$/);
+  if (closingOnly) return { thinking: closingOnly[1].trim(), answer: closingOnly[2].trim(), open: false };
+  const open = text.match(/^([\s\S]*?)<(?:think|thought)>([\s\S]*)$/);
   if (open) return { thinking: open[2], answer: '', open: true };
   return { thinking: '', answer: text, open: false };
 }
@@ -755,28 +776,42 @@ function splitThinkingClient(raw) {
 function renderAssistantContent(row, rawContent, explicitReasoning = '', { streaming = false, thinkElapsed = null } = {}) {
   let thinking = explicitReasoning || '';
   let answer = rawContent || '';
-  let thinkOpen = false;
+  let thinkStillStreaming = false;
 
   if (!thinking) {
     const parsed = splitThinkingClient(rawContent);
     thinking = parsed.thinking;
     answer = parsed.answer;
-    thinkOpen = parsed.open;
-  } else if (streaming && !answer) {
-    thinkOpen = true;
+    thinkStillStreaming = streaming && parsed.open;
+  } else {
+    thinkStillStreaming = streaming && !answer.trim();
   }
 
   const box = row.querySelector('.think-box');
   if (box) {
-    box.classList.toggle('hidden', !thinking);
-    box.classList.toggle('streaming', streaming && thinkOpen);
-    if (thinking) {
-      box.querySelector('.think-body').textContent = thinking;
+    const hasThink = !!thinking.trim();
+    box.classList.toggle('hidden', !hasThink);
+    box.classList.toggle('streaming', thinkStillStreaming);
+    box.classList.toggle('done', hasThink && !thinkStillStreaming);
+
+    if (hasThink) {
+      const bodyEl = box.querySelector('.think-body');
+      bodyEl.textContent = thinking.trim();
+      const isExpanded = box.classList.contains('open');
+      if (thinkStillStreaming || !isExpanded) {
+        // Keep scrolled to the bottom so both live streaming and 2-line collapsed preview show the latest thinking
+        requestAnimationFrame(() => { bodyEl.scrollTop = bodyEl.scrollHeight; });
+      }
+
       const label = box.querySelector('.think-label');
-      if (streaming && thinkOpen) {
+      const action = box.querySelector('.think-action');
+
+      if (thinkStillStreaming) {
         label.textContent = thinkElapsed ? `Sedang berpikir… (${thinkElapsed} dtk)` : 'Sedang berpikir…';
+        if (action) action.textContent = '';
       } else {
         label.textContent = thinkElapsed ? `Proses berpikir · ${thinkElapsed} dtk` : 'Proses berpikir';
+        if (action) action.textContent = isExpanded ? 'Sembunyikan' : 'Lihat';
       }
     }
   }
@@ -883,10 +918,21 @@ function enhanceTables(container) {
 
 // ── Event Delegation on Messages ─────────────────────────────────────────────
 $('messages').addEventListener('click', async (e) => {
-  // Toggle thinking box
-  const thinkBtn = e.target.closest('.think-toggle');
-  if (thinkBtn) {
-    thinkBtn.closest('.think-box').classList.toggle('open');
+  // Toggle thinking box (header or collapsed 2-line preview)
+  const thinkTrigger = e.target.closest('.think-toggle') || e.target.closest('.think-box.done:not(.open) .think-body');
+  if (thinkTrigger) {
+    const box = thinkTrigger.closest('.think-box');
+    const isOpen = box.classList.toggle('open');
+    const toggleBtn = box.querySelector('.think-toggle');
+    if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(isOpen));
+    const action = box.querySelector('.think-action');
+    if (action && !box.classList.contains('streaming')) {
+      action.textContent = isOpen ? 'Sembunyikan' : 'Lihat';
+    }
+    if (!isOpen) {
+      const bodyEl = box.querySelector('.think-body');
+      if (bodyEl) requestAnimationFrame(() => { bodyEl.scrollTop = bodyEl.scrollHeight; });
+    }
     return;
   }
 
