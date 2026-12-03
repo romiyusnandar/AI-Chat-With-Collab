@@ -4,6 +4,7 @@ let chats = [];
 let currentChat = null;
 let currentSettings = null;
 let thinkingEnabled = localStorage.getItem('thinkingEnabled') !== 'off';
+let toolsEnabled = localStorage.getItem('toolsEnabled') !== 'off';
 let activeAbortController = null;
 let isStreaming = false;
 let autoScrollPinned = true;
@@ -355,11 +356,16 @@ async function openChat(chatId) {
   const box = $('messages');
   box.innerHTML = '';
   messages.forEach((m, idx) => {
+    let parsedTools = [];
+    if (m.tool_calls) {
+      try { parsedTools = JSON.parse(m.tool_calls); } catch {}
+    }
     addBubble({
       id: m.id,
       role: m.role,
       content: m.content,
       reasoning: m.reasoning || '',
+      toolCalls: parsedTools,
       tokensPerSec: m.tokens_per_sec,
       isLast: idx === messages.length - 1,
     });
@@ -461,7 +467,7 @@ document.querySelectorAll('.starter-chip').forEach((btn) => {
   };
 });
 
-// ── Thinking Toggle & Composer ───────────────────────────────────────────────
+// ── Thinking & Tools Toggle + Composer ───────────────────────────────────────
 function updateThinkingToggleUI() {
   const btn = $('thinking-toggle-btn');
   btn.classList.toggle('on', thinkingEnabled);
@@ -475,6 +481,21 @@ $('thinking-toggle-btn').onclick = () => {
   updateThinkingToggleUI();
 };
 updateThinkingToggleUI();
+
+function updateToolsToggleUI() {
+  const btn = $('tools-toggle-btn');
+  if (!btn) return;
+  btn.classList.toggle('on', toolsEnabled);
+  btn.title = toolsEnabled
+    ? 'Tools (Web Search, Fetch URL, Waktu, Kalkulator): AKTIF'
+    : 'Tools: NONAKTIF (klik untuk aktifkan)';
+}
+$('tools-toggle-btn').onclick = () => {
+  toolsEnabled = !toolsEnabled;
+  localStorage.setItem('toolsEnabled', toolsEnabled ? 'on' : 'off');
+  updateToolsToggleUI();
+};
+updateToolsToggleUI();
 
 function autoResizeTextarea() {
   const ta = $('input');
@@ -569,6 +590,7 @@ async function sendMessage(overrideText = null) {
   await streamIntoAssistantBubble(`/api/chats/${currentChat.id}/send`, {
     message: text,
     thinking: thinkingEnabled,
+    tools: toolsEnabled,
   }, userRow);
 }
 
@@ -581,6 +603,7 @@ async function regenerateLast() {
   }
   await streamIntoAssistantBubble(`/api/chats/${currentChat.id}/regenerate`, {
     thinking: thinkingEnabled,
+    tools: toolsEnabled,
   });
 }
 
@@ -646,7 +669,13 @@ async function streamIntoAssistantBubble(endpoint, payload, userRow = null) {
         let data;
         try { data = JSON.parse(dataMatch[1]); } catch { continue; }
 
-        if (event === 'reasoning') {
+        if (event === 'tool_start') {
+          upsertToolCard(row, { ...data, status: 'running' });
+          scrollDown(false);
+        } else if (event === 'tool_result') {
+          upsertToolCard(row, { ...data, status: data.ok ? 'done' : 'failed' });
+          scrollDown(false);
+        } else if (event === 'reasoning') {
           if (thinkStart === null) thinkStart = Date.now();
           rawReasoning += data.t;
           thinkElapsed = ((Date.now() - thinkStart) / 1000).toFixed(1);
@@ -705,7 +734,7 @@ async function streamIntoAssistantBubble(endpoint, payload, userRow = null) {
 // ── Message Rendering ────────────────────────────────────────────────────────
 marked.setOptions({ breaks: true, gfm: true });
 
-function addBubble({ id = '', role, content = '', reasoning = '', tokensPerSec = null, isLast = false }) {
+function addBubble({ id = '', role, content = '', reasoning = '', toolCalls = [], tokensPerSec = null, isLast = false }) {
   const box = $('messages');
   const row = document.createElement('div');
   row.className = `msg-row ${role}`;
@@ -724,6 +753,7 @@ function addBubble({ id = '', role, content = '', reasoning = '', tokensPerSec =
           </button>
           <div class="think-body"></div>
         </div>
+        <div class="tool-calls-box hidden"></div>
         <div class="msg-content"></div>
       </div>
       <div class="msg-footer">
@@ -732,6 +762,9 @@ function addBubble({ id = '', role, content = '', reasoning = '', tokensPerSec =
         <span class="msg-tps tabular"></span>
       </div>
     `;
+    if (Array.isArray(toolCalls) && toolCalls.length) {
+      toolCalls.forEach((tc) => upsertToolCard(row, { ...tc, status: tc.ok === false ? 'failed' : 'done' }));
+    }
     renderAssistantContent(row, content, reasoning, { streaming: false });
     setAssistantFooterMeta(row, tokensPerSec);
   } else {
@@ -760,6 +793,46 @@ function setAssistantFooterMeta(row, tokensPerSec) {
   const tpsEl = row.querySelector('.msg-tps');
   if (!tpsEl) return;
   tpsEl.textContent = tokensPerSec ? `${tokensPerSec} tok/s` : '';
+}
+
+function formatToolTitle(name, args = {}) {
+  if (name === 'web_search') return `Cari di web: "${args.query || ''}"`;
+  if (name === 'fetch_url') return `Baca URL: ${args.url || ''}`;
+  if (name === 'get_current_time') return 'Cek waktu saat ini';
+  if (name === 'calculate') return `Hitung: ${args.expression || ''}`;
+  return `Tool: ${name}`;
+}
+
+function upsertToolCard(row, { id, name, args = {}, status = 'running', summary = '', preview = '' }) {
+  const container = row.querySelector('.tool-calls-box');
+  if (!container) return;
+  container.classList.remove('hidden');
+
+  const safeId = CSS.escape ? CSS.escape(String(id || name)) : String(id || name);
+  let card = container.querySelector(`.tool-card[data-tool-id="${safeId}"]`);
+  if (!card) {
+    card = document.createElement('div');
+    card.className = `tool-card ${status}`;
+    card.dataset.toolId = String(id || name);
+    card.innerHTML = `
+      <button type="button" class="tool-card-head">
+        <span class="tool-card-dot" aria-hidden="true"></span>
+        <span class="tool-card-title"></span>
+        <span class="tool-card-summary"></span>
+        ${ICONS.chevron}
+      </button>
+      <div class="tool-card-preview"></div>
+    `;
+    container.appendChild(card);
+  }
+
+  card.classList.remove('running', 'done', 'failed');
+  card.classList.add(status);
+  card.querySelector('.tool-card-title').textContent = formatToolTitle(name, args);
+  card.querySelector('.tool-card-summary').textContent = status === 'running' ? 'Menjalankan…' : (summary || 'Selesai');
+  if (preview) {
+    card.querySelector('.tool-card-preview').textContent = preview;
+  }
 }
 
 function splitThinkingClient(raw) {
@@ -918,6 +991,13 @@ function enhanceTables(container) {
 
 // ── Event Delegation on Messages ─────────────────────────────────────────────
 $('messages').addEventListener('click', async (e) => {
+  // Toggle tool card preview
+  const toolHead = e.target.closest('.tool-card-head');
+  if (toolHead) {
+    toolHead.closest('.tool-card').classList.toggle('open');
+    return;
+  }
+
   // Toggle thinking box (header or collapsed 2-line preview)
   const thinkTrigger = e.target.closest('.think-toggle') || e.target.closest('.think-box.done:not(.open) .think-body');
   if (thinkTrigger) {
@@ -1018,6 +1098,7 @@ function startInlineEdit(row) {
       renderMarkdownInto(card.querySelector('.msg-content'), nextText);
       await streamIntoAssistantBubble(`/api/chats/${currentChat.id}/regenerate`, {
         thinking: thinkingEnabled,
+        tools: toolsEnabled,
       });
     } else {
       // Newly sent message without reloaded ID yet — reload chat first

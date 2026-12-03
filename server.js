@@ -140,7 +140,7 @@ function splitInlineThink(rawContent, existingReasoning) {
 }
 
 // Shared SSE streaming runner for both /send and /regenerate
-async function runStreamResponse(req, res, chat, { thinking = true, userMessageId = null } = {}) {
+async function runStreamResponse(req, res, chat, { thinking = true, toolsEnabled = false, userMessageId = null } = {}) {
   const history = Messages.listByChat(chat.id).map(m => ({ role: m.role, content: m.content }));
 
   res.writeHead(200, {
@@ -167,6 +167,7 @@ async function runStreamResponse(req, res, chat, { thinking = true, userMessageI
 
   let rawContent = '';
   let rawReasoning = '';
+  const recordedTools = [];
   const startedAt = Date.now();
   let firstChunkAt = null;
 
@@ -174,13 +175,34 @@ async function runStreamResponse(req, res, chat, { thinking = true, userMessageI
     for await (const chunk of streamChat(history, {
       chatSystemPrompt: chat.system_prompt,
       thinking,
+      toolsEnabled,
       signal: abortController.signal,
     })) {
-      if (firstChunkAt === null) firstChunkAt = Date.now();
-      if (chunk.type === 'reasoning') {
+      if (chunk.type === 'tool_start') {
+        send('tool_start', { id: chunk.id, name: chunk.name, args: chunk.args });
+      } else if (chunk.type === 'tool_result') {
+        recordedTools.push({
+          id: chunk.id,
+          name: chunk.name,
+          args: chunk.args,
+          ok: chunk.ok,
+          summary: chunk.summary,
+          preview: chunk.preview,
+        });
+        send('tool_result', {
+          id: chunk.id,
+          name: chunk.name,
+          args: chunk.args,
+          ok: chunk.ok,
+          summary: chunk.summary,
+          preview: chunk.preview,
+        });
+      } else if (chunk.type === 'reasoning') {
+        if (firstChunkAt === null) firstChunkAt = Date.now();
         rawReasoning += chunk.text;
         send('reasoning', { t: chunk.text });
-      } else {
+      } else if (chunk.type === 'content') {
+        if (firstChunkAt === null) firstChunkAt = Date.now();
         rawContent += chunk.text;
         send('token', { t: chunk.text });
       }
@@ -192,7 +214,11 @@ async function runStreamResponse(req, res, chat, { thinking = true, userMessageI
 
     const { reasoning, content } = splitInlineThink(rawContent, rawReasoning);
     const finalContent = content || (reasoning ? '(hanya proses berpikir, tanpa jawaban akhir)' : '(tidak ada balasan)');
-    const messageId = Messages.add(chat.id, 'assistant', finalContent, { reasoning, tokensPerSec });
+    const messageId = Messages.add(chat.id, 'assistant', finalContent, {
+      reasoning,
+      toolCalls: recordedTools,
+      tokensPerSec,
+    });
 
     const updatedMsgs = Messages.listByChat(chat.id);
     const context = estimateContextUsage(updatedMsgs, chat.system_prompt);
@@ -202,6 +228,7 @@ async function runStreamResponse(req, res, chat, { thinking = true, userMessageI
       userMessageId,
       content: finalContent,
       reasoning,
+      toolCalls: recordedTools,
       tokensPerSec,
       context,
       title: Chats.get(chat.id)?.title,
@@ -210,8 +237,11 @@ async function runStreamResponse(req, res, chat, { thinking = true, userMessageI
     const isAbort = clientClosed || err.name === 'AbortError' || abortController.signal.aborted;
     const { reasoning, content } = splitInlineThink(rawContent, rawReasoning);
 
-    if (content || reasoning) {
-      Messages.add(chat.id, 'assistant', content || '(dihentikan)', { reasoning });
+    if (content || reasoning || recordedTools.length) {
+      Messages.add(chat.id, 'assistant', content || '(dihentikan)', {
+        reasoning,
+        toolCalls: recordedTools,
+      });
     }
     if (!isAbort) {
       console.error('Kesalahan stream:', err.message);
@@ -229,6 +259,7 @@ app.post('/api/chats/:chatId/send', async (req, res) => {
   const userMessage = (req.body?.message || '').trim();
   if (!userMessage) return res.status(400).json({ error: 'Pesan wajib diisi' });
   const thinking = req.body?.thinking !== false;
+  const toolsEnabled = req.body?.tools === true;
 
   const userMessageId = Messages.add(chat.id, 'user', userMessage);
 
@@ -239,7 +270,7 @@ app.post('/api/chats/:chatId/send', async (req, res) => {
     Chats.setTitle(chat.id, cleanTitle);
   }
 
-  await runStreamResponse(req, res, Chats.get(chat.id), { thinking, userMessageId });
+  await runStreamResponse(req, res, Chats.get(chat.id), { thinking, toolsEnabled, userMessageId });
 });
 
 app.post('/api/chats/:chatId/regenerate', async (req, res) => {
@@ -254,7 +285,8 @@ app.post('/api/chats/:chatId/regenerate', async (req, res) => {
   if (!hasUser) return res.status(400).json({ error: 'Tidak ada pesan untuk diulang' });
 
   const thinking = req.body?.thinking !== false;
-  await runStreamResponse(req, res, chat, { thinking });
+  const toolsEnabled = req.body?.tools === true;
+  await runStreamResponse(req, res, chat, { thinking, toolsEnabled });
 });
 
 // Serve browser builds of markdown/sanitizer/math/highlight libs straight from node_modules

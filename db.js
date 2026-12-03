@@ -86,6 +86,9 @@ function migrateIfNeeded() {
     if (!mcols.includes('tokens_per_sec')) {
       db.exec('ALTER TABLE messages ADD COLUMN tokens_per_sec REAL DEFAULT NULL');
     }
+    if (!mcols.includes('tool_calls')) {
+      db.exec("ALTER TABLE messages ADD COLUMN tool_calls TEXT DEFAULT ''");
+    }
   }
 }
 
@@ -107,6 +110,7 @@ db.exec(`
     role           TEXT NOT NULL,
     content        TEXT NOT NULL,
     reasoning      TEXT DEFAULT '',
+    tool_calls     TEXT DEFAULT '',
     tokens_per_sec REAL DEFAULT NULL,
     created_at     TEXT NOT NULL
   );
@@ -164,11 +168,14 @@ const Chats = {
 const Messages = {
   listByChat: (chatId) => db.prepare('SELECT * FROM messages WHERE chat_id = ? ORDER BY id ASC').all(chatId),
   get: (id) => db.prepare('SELECT * FROM messages WHERE id = ?').get(id),
-  add(chatId, role, content, { reasoning = '', tokensPerSec = null } = {}) {
+  add(chatId, role, content, { reasoning = '', toolCalls = '', tokensPerSec = null } = {}) {
+    const serializedTools = Array.isArray(toolCalls)
+      ? (toolCalls.length ? JSON.stringify(toolCalls) : '')
+      : (toolCalls || '');
     const info = db.prepare(`
-      INSERT INTO messages (chat_id, role, content, reasoning, tokens_per_sec, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(chatId, role, content, reasoning || '', tokensPerSec, now());
+      INSERT INTO messages (chat_id, role, content, reasoning, tool_calls, tokens_per_sec, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(chatId, role, content, reasoning || '', serializedTools, tokensPerSec, now());
     Chats.touch(chatId);
     return Number(info.lastInsertRowid);
   },
