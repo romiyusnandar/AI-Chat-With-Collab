@@ -288,9 +288,10 @@ async function* streamSingleTurn(messages, { cfg, thinking = true, tools = null,
  */
 async function* streamChat(history, { chatSystemPrompt = '', thinking = true, toolsEnabled = false, signal = null } = {}) {
   const cfg = getRuntimeConfig();
-  let useNativeTools = toolsEnabled;
-  let usePromptTools = false;
-  let messages = buildMessages(history, { chatSystemPrompt, thinking, toolsEnabled, promptTools: false, cfg });
+  // Use prompt-based <tool_call> protocol for Ollama/GGUF compatibility:
+  // Sending native `tools` + `think` + `stream` to ollama_chat causes Ollama/LiteLLM
+  // to buffer or hang streaming and duplicate tool instructions.
+  let messages = buildMessages(history, { chatSystemPrompt, thinking, toolsEnabled, promptTools: toolsEnabled, cfg });
   const MAX_ROUNDS = 5;
 
   for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -298,72 +299,50 @@ async function* streamChat(history, { chatSystemPrompt = '', thinking = true, to
     let pendingToolCalls = null;
     const bufferedContent = [];
 
-    try {
-      for await (const ev of streamSingleTurn(messages, {
-        cfg,
-        thinking,
-        tools: useNativeTools ? TOOL_DEFINITIONS : null,
-        signal,
-      })) {
-        if (ev.type === 'tool_calls') {
-          pendingToolCalls = ev.toolCalls;
-        } else if (ev.type === 'content') {
-          turnContent += ev.text;
-          const trimmedStart = turnContent.trimStart();
-          const maybeToolTag =
-            toolsEnabled &&
-            trimmedStart.length > 0 &&
-            ('<tool_call>'.startsWith(trimmedStart) || trimmedStart.startsWith('<tool_call'));
-          if (maybeToolTag) {
-            bufferedContent.push(ev);
-          } else {
-            if (bufferedContent.length) {
-              while (bufferedContent.length) yield bufferedContent.shift();
-            }
-            yield ev;
-          }
+    for await (const ev of streamSingleTurn(messages, {
+      cfg,
+      thinking,
+      tools: null,
+      signal,
+    })) {
+      if (ev.type === 'tool_calls') {
+        pendingToolCalls = ev.toolCalls;
+      } else if (ev.type === 'content') {
+        turnContent += ev.text;
+        const trimmedStart = turnContent.trimStart();
+        const maybeToolTag =
+          toolsEnabled &&
+          trimmedStart.length > 0 &&
+          ('<tool_call>'.startsWith(trimmedStart) || trimmedStart.startsWith('<tool_call'));
+        if (maybeToolTag) {
+          bufferedContent.push(ev);
         } else {
+          if (bufferedContent.length) {
+            while (bufferedContent.length) yield bufferedContent.shift();
+          }
           yield ev;
         }
+      } else {
+        yield ev;
       }
-    } catch (err) {
-      // Fallback to prompt-based <tool_call> mode if model/Ollama rejects native `tools` param
-      const msg = (err.rawBody || err.message || '').toLowerCase();
-      if (useNativeTools && round === 0 && msg.includes('tool')) {
-        console.warn('[tools] Model tidak mendukung native tools, beralih ke prompt-tool mode.');
-        useNativeTools = false;
-        usePromptTools = true;
-        messages = buildMessages(history, { chatSystemPrompt, thinking, toolsEnabled: true, promptTools: true, cfg });
-        round = -1; // retry round 0 in prompt-tool mode
-        continue;
-      }
-      throw err;
     }
 
-    // Also detect inline <tool_call>...</tool_call> emitted in content (works even if proxy drops `tools` param)
-    let triggeredInline = false;
+    // Detect inline <tool_call>...</tool_call> emitted in content
     if ((!pendingToolCalls || !pendingToolCalls.length) && toolsEnabled && turnContent.includes('<tool_call>')) {
       const inlineCalls = parseInlineToolCalls(turnContent);
       if (inlineCalls.length) {
         pendingToolCalls = inlineCalls;
-        triggeredInline = true;
-      } else if (bufferedContent.length) {
-        for (const ev of bufferedContent) yield ev;
       }
     }
 
-    if (!pendingToolCalls || !pendingToolCalls.length) return;
-
-    const useTextToolProtocol = usePromptTools || triggeredInline;
-    if (useTextToolProtocol) {
-      messages.push({ role: 'assistant', content: turnContent });
-    } else {
-      messages.push({
-        role: 'assistant',
-        content: turnContent || '',
-        tool_calls: pendingToolCalls,
-      });
+    if (!pendingToolCalls || !pendingToolCalls.length) {
+      if (bufferedContent.length) {
+        for (const ev of bufferedContent) yield ev;
+      }
+      return;
     }
+
+    messages.push({ role: 'assistant', content: turnContent });
 
     const promptToolResponses = [];
     for (const tc of pendingToolCalls) {
@@ -383,19 +362,10 @@ async function* streamChat(history, { chatSystemPrompt = '', thinking = true, to
         preview: (result.content || '').slice(0, 1200),
       };
 
-      if (useTextToolProtocol) {
-        promptToolResponses.push(`<tool_response name="${tc.function.name}">\n${result.content}\n</tool_response>`);
-      } else {
-        messages.push({
-          role: 'tool',
-          tool_call_id: tc.id,
-          name: tc.function.name,
-          content: result.content,
-        });
-      }
+      promptToolResponses.push(`<tool_response name="${tc.function.name}">\n${result.content}\n</tool_response>`);
     }
 
-    if (useTextToolProtocol && promptToolResponses.length) {
+    if (promptToolResponses.length) {
       messages.push({
         role: 'user',
         content: `${promptToolResponses.join('\n\n')}\n\nGunakan hasil tool di atas untuk menjawab pertanyaan pengguna secara langsung.`,
