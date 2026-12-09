@@ -55,8 +55,10 @@ function buildPromptToolsInstruction() {
     'You have access to the following local tools:\n' +
     `${specs}\n\n` +
     'When you need to use a tool (for current date/time, web search, reading a URL, or math), ' +
-    'reply ONLY with one or more blocks in this exact format and nothing else:\n' +
-    '<tool_call>{"name": "tool_name", "arguments": {"param": "value"}}</tool_call>\n' +
+    'reply ONLY with valid JSON inside <tool_call>...</tool_call> and nothing else.\n' +
+    'Examples:\n' +
+    '<tool_call>{"name": "get_current_time", "arguments": {}}</tool_call>\n' +
+    '<tool_call>{"name": "web_search", "arguments": {"query": "berita terbaru hari ini"}}</tool_call>\n' +
     'After receiving <tool_response> results, answer the user clearly and concisely.'
   );
 }
@@ -64,23 +66,43 @@ function buildPromptToolsInstruction() {
 function parseInlineToolCalls(text) {
   const calls = [];
   const regex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+  const knownNames = new Set(TOOL_DEFINITIONS.map((t) => t.function.name));
   let match;
   let idx = 0;
   while ((match = regex.exec(text || '')) !== null) {
+    const raw = match[1].trim();
+    let parsed = null;
     try {
-      const parsed = JSON.parse(match[1]);
-      if (parsed && typeof parsed.name === 'string') {
-        calls.push({
-          id: `inline_call_${Date.now()}_${idx++}`,
-          type: 'function',
-          function: {
-            name: parsed.name,
-            arguments: JSON.stringify(parsed.arguments || parsed.parameters || {}),
-          },
-        });
-      }
+      parsed = JSON.parse(raw);
     } catch {
-      // Ignore malformed JSON inside <tool_call>
+      // Repair common small-model JSON typos (e.g. {"name": "tool_name": "get_current_time", ...} or trailing commas)
+      const repaired = raw
+        .replace(/"name"\s*:\s*"tool_name"\s*:\s*/gi, '"name": ')
+        .replace(/,\s*([}\]])/g, '$1');
+      try {
+        parsed = JSON.parse(repaired);
+      } catch {
+        // Last resort: extract known tool name + arguments object if present
+        const nameMatch = repaired.match(new RegExp(`"(${[...knownNames].join('|')})"`));
+        if (nameMatch) {
+          let args = {};
+          const argsMatch = repaired.match(/"(?:arguments|parameters)"\s*:\s*(\{[\s\S]*\})/);
+          if (argsMatch) {
+            try { args = JSON.parse(argsMatch[1]); } catch {}
+          }
+          parsed = { name: nameMatch[1], arguments: args };
+        }
+      }
+    }
+    if (parsed && typeof parsed.name === 'string' && knownNames.has(parsed.name)) {
+      calls.push({
+        id: `inline_call_${Date.now()}_${idx++}`,
+        type: 'function',
+        function: {
+          name: parsed.name,
+          arguments: JSON.stringify(parsed.arguments || parsed.parameters || {}),
+        },
+      });
     }
   }
   return calls;
